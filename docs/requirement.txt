@@ -1,0 +1,12 @@
+Build a backend service that records usage events for a multi-tenant SaaS product and lets each tenant query their own usage.
+Constraints
+Time box: ~6–8 hours of focused work. Note what you'd do with extra time instead.
+Submission window: 5 days from receiving this brief.
+Stack: Python, FastAPI, PostgreSQL 15+. Anything else is your choice.
+AI tools: Allowed. Be able to justify every decision in your submission.
+Requirements
+You decide the API, the data model and how it's stored in PostgreSQL.
+Seed it with a realistic dataset of at least 50 million events across many tenants, and make it hold up under heavy, concurrent writes and reads.
+Tell us:
+How you know it's fast
+What would break first if traffic and data grew 10×
