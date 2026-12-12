@@ -92,10 +92,10 @@ Keep layers thin. Repositories do not commit or create nested transactions; the 
 ## 5. Security and database access
 
 - Use `X-API-Key: <opaque API key>`. Provision high-entropy keys (at least 256 random bits) through a local setup or seed tool. Store SHA-256 digests of generated random keys. Never log keys, credential headers or arbitrary metadata.
-- Reject missing, invalid and inactive keys with a generic `401`. The key lookup uses the tenants table; tenant event access starts only after authentication. TLS is required for a real deployment.
-- Separate migration and seed credentials from the runtime role. Use a non-owner, non-superuser runtime login. Grant execution of the authentication lookup function and SELECT and INSERT on the event parent table. Deny direct access to tenant records and child partitions.
+- Fetch the tenant ID, stored digest and active flag with a parameterized lookup by digest. Validate the digest and active flag in FastAPI. Reject missing, invalid and inactive keys with a generic `401`. TLS is required for a real deployment.
+- Use a PostgreSQL connection string in `DATABASE_URL` for app startup and migrations. Schema setup requires ownership or creation rights. The application handles tenant isolation.
 - Keep tenant identity in request-local application state. Bind the authenticated tenant ID to every insert and to explicit `tenant_id = %s` read predicates. The API enforces tenant isolation with PostgreSQL row-level security disabled.
-- Test cross-tenant API access, rollback and pool reuse with the real runtime role. Direct use of runtime credentials can access all tenants through the parent table, so restrict those credentials to the API.
+- Test cross-tenant API access, rollback and pool reuse on PostgreSQL. Restrict access to the database credentials because they allow queries across tenants.
 - Use Psycopg `%s` placeholders for values and `psycopg.sql` for dynamic identifiers. Never interpolate request data into SQL. Map sort/granularity options to fixed allowlisted SQL fragments.
 - Bound request size at the ASGI layer or ingress (2 MiB initial cap), batch size (500), metadata (2 KiB UTF-8 serialized), page size (200), query range (90 days), pool waits and SQL execution time. Check streamed request bytes, not only Content-Length. These are adjustable design defaults.
 - Return generic errors; no SQL strings, stack traces, secrets or unrelated tenant data in HTTP responses.
@@ -112,11 +112,11 @@ Keep layers thin. Repositories do not commit or create nested transactions; the 
 
 ## 7. PostgreSQL performance rules
 
-- Use append-only events, 16 hash partitions by tenant ID as a starting hypothesis, and two B-tree indexes: unique `(tenant_id, event_id)` and `(tenant_id, occurred_at DESC, event_id DESC)`.
-- The first index ensures correctness; the second serves tenant/time reads and ordered pagination. Do not create redundant single-column indexes, a JSONB GIN index, or an event-type index without measurements.
+- Use append-only events, 16 hash partitions by tenant ID and two B-tree indexes. The unique `(tenant_id, event_id)` index enforces idempotency. The `(tenant_id, occurred_at DESC)` index serves tenant/time reads.
+- Use `event_id` in the pagination order and cursor for timestamp ties. Evaluate additional indexes with benchmark data.
 - BRIN is an experiment for time-range scans, not an automatic replacement for a tenant-specific ordered B-tree. Check physical correlation in `pg_stats`; late events and interleaved tenants can reduce its value.
 - Keep direct SQL aggregation initially. Add pre-aggregation only after large-tenant summary tests show a material problem; avoid synchronous per-event counter hotspots.
-- Run `EXPLAIN (ANALYZE, BUFFERS)` for representative queries using the runtime role, explicit tenant filters and realistic time ranges. Include `WAL` when evaluating writes. `EXPLAIN ANALYZE` executes its statement. Benchmark writes only on disposable data.
+- Run `EXPLAIN (ANALYZE, BUFFERS)` for representative queries using explicit tenant filters and realistic time ranges. Include `WAL` when evaluating writes. `EXPLAIN ANALYZE` executes its statement. Benchmark writes only on disposable data.
 - Monitor partition sizes, index sizes/usage, WAL bytes per committed event, cache behavior, waits, checkpoint pressure, CPU, disk I/O, pool waits and application latency. Use interval deltas for cumulative statistics. Do not infer physical disk I/O from PostgreSQL buffer misses alone.
 - Do not claim that 16 partitions, UUIDv7, reduced fillfactor, extra indexes or tuning values are faster until benchmarked.
 
@@ -133,11 +133,11 @@ Keep layers thin. Repositories do not commit or create nested transactions; the 
 
 ## 9. Test requirements
 
-Use a separate small test database with the real migrations and runtime role. At minimum cover:
+Use a separate small test database with the real migrations. At minimum cover:
 
 - Valid single/batch inserts, empty or oversized batch, invalid quantity/type/time/metadata, batch atomicity.
 - Repeated IDs within a batch, simultaneous retries, overlapping batches, same ID across tenants, first-payload-wins semantics, retry after a committed write.
-- Missing, invalid and inactive API keys, rejected tenant overrides, cross-tenant list and summary requests, denied direct partition access, and alternating tenants over a reused pool connection.
+- Missing, invalid and inactive API keys, rejected tenant overrides, cross-tenant list and summary requests, and alternating tenants over a reused pool connection.
 - Exact summary quantities/counts by UTC bucket and type; late arrivals, half-open time boundaries, large totals, empty ranges.
 - Pagination with equal timestamps, no duplicates/skips on static data, malformed cursor and mismatched tenant/filter rejection; document concurrent-insert behavior separately.
 - Pool/DB failure behavior, health endpoints and clean startup/shutdown. Test induced failures where feasible; explicitly mark untested cases.

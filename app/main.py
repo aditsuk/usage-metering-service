@@ -6,14 +6,15 @@ from fastapi import FastAPI
 
 from app.api.routes import router
 from app.config import Settings
-from app.database import create_pool
+from app.database import create_pool, request_timings
 from app.exceptions import configure_logging, error_response, install_error_handlers, logger
 
 
 class RequestMiddleware:
-    def __init__(self, app, max_bytes: int):
+    def __init__(self, app, max_bytes: int, benchmark_timings: bool = False):
         self.app = app
         self.max_bytes = max_bytes
+        self.benchmark_timings = benchmark_timings
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -24,6 +25,8 @@ class RequestMiddleware:
         request_id = uuid4().hex
         status = 500
         response_started = False
+        timings = {} if self.benchmark_timings else None
+        token = request_timings.set(timings) if timings is not None else None
 
         async def send_with_id(message):
             nonlocal status, response_started
@@ -31,6 +34,12 @@ class RequestMiddleware:
                 status = message["status"]
                 response_started = True
                 message["headers"].append((b"x-request-id", request_id.encode()))
+                if timings is not None:
+                    fields = [f"app;dur={(time.monotonic() - started) * 1000:.3f}"]
+                    fields.extend(f"{name};dur={value:.3f}" for name, value in timings.items() if name != "pool_busy")
+                    if "pool_busy" in timings:
+                        fields.append(f'pool_busy;desc="{timings["pool_busy"]:.4f}"')
+                    message["headers"].append((b"server-timing", ", ".join(fields).encode()))
             await send(message)
 
         try:
@@ -48,6 +57,8 @@ class RequestMiddleware:
             response = error_response(500, "internal_error", "Internal server error")
             await response(scope, receive, send_with_id)
         finally:
+            if token is not None:
+                request_timings.reset(token)
             logger.info(
                 "request",
                 extra={"fields": {
@@ -101,7 +112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="Usage Metering Service", version="1.0", lifespan=lifespan)
     app.state.settings = settings
-    app.add_middleware(RequestMiddleware, max_bytes=settings.max_request_bytes)
+    app.add_middleware(RequestMiddleware, max_bytes=settings.max_request_bytes, benchmark_timings=settings.benchmark_timings)
     install_error_handlers(app)
     app.include_router(router)
     return app

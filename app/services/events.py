@@ -5,9 +5,10 @@ import json
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from fastapi import Request
+from psycopg import AsyncConnection
+from psycopg.rows import DictRow
 
-from app.auth import tenant_connection
+from app.config import Settings
 from app.exceptions import ApiError
 from app.repositories import events as repository
 from app.schemas import EventInput, EventPage, EventType, Granularity, IngestionResult, UsageSummary
@@ -49,25 +50,24 @@ def decode_cursor(cursor: str, scope: str, start: datetime, end: datetime) -> tu
     return timestamp, event_id
 
 
-async def ingest(request: Request, digest: bytes, events: list[EventInput]) -> IngestionResult:
-    async with tenant_connection(request, digest) as (connection, tenant_id):
-        inserted = await repository.insert_events(connection, tenant_id, events)
+async def ingest(
+    connection: AsyncConnection[DictRow], tenant_id: int, events: list[EventInput],
+) -> IngestionResult:
+    inserted = await repository.insert_events(connection, tenant_id, events)
     return IngestionResult(received=len(events), inserted=inserted, duplicates=len(events) - inserted)
 
 
 async def page(
-    request: Request, digest: bytes, start: datetime, end: datetime,
+    connection: AsyncConnection[DictRow], tenant_id: int, settings: Settings, start: datetime, end: datetime,
     event_type: EventType | None, limit: int | None, cursor: str | None,
 ) -> EventPage:
-    settings = request.app.state.settings
     start, end = time_range(start, end, settings.max_range_days)
     limit = limit if limit is not None else settings.default_page_size
     if limit > settings.max_page_size:
         raise ApiError(422, "invalid_limit", f"limit must be at most {settings.max_page_size}")
-    async with tenant_connection(request, digest) as (connection, tenant_id):
-        scope = cursor_scope(tenant_id, start, end, event_type)
-        position = decode_cursor(cursor, scope, start, end) if cursor else None
-        rows = await repository.list_events(connection, tenant_id, start, end, event_type, position, limit + 1)
+    scope = cursor_scope(tenant_id, start, end, event_type)
+    position = decode_cursor(cursor, scope, start, end) if cursor else None
+    rows = await repository.list_events(connection, tenant_id, start, end, event_type, position, limit + 1)
     next_cursor = None
     if len(rows) > limit:
         rows = rows[:limit]
@@ -76,10 +76,9 @@ async def page(
 
 
 async def summary(
-    request: Request, digest: bytes, start: datetime, end: datetime,
-    event_type: EventType | None, granularity: Granularity,
+    connection: AsyncConnection[DictRow], tenant_id: int, start: datetime, end: datetime,
+    event_type: EventType | None, granularity: Granularity, max_range_days: int,
 ) -> UsageSummary:
-    start, end = time_range(start, end, request.app.state.settings.max_range_days)
-    async with tenant_connection(request, digest) as (connection, tenant_id):
-        rows = await repository.summarize(connection, tenant_id, start, end, event_type, granularity)
+    start, end = time_range(start, end, max_range_days)
+    rows = await repository.summarize(connection, tenant_id, start, end, event_type, granularity)
     return UsageSummary(granularity=granularity, buckets=rows)

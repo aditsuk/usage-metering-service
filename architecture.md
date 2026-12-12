@@ -43,12 +43,12 @@ flowchart TD
     PG --- T[Tenants / key digests]
     PG --- P[Usage events parent]
     P --- H[16 tenant hash partitions / local B-tree indexes]
-    SEED[Privileged offline seed / migrations] --> PG
+    SEED[Offline seed / migrations] --> PG
     K6[k6 HTTP load generator] --> API
     MON[SQL stats / OS metrics] -. observes .-> PG
 ```
 
-API modules share one deployment and database. Run two Uvicorn workers initially, each with an independent async pool. The seed/migration tool and monitoring queries use separate credentials, not the runtime API role. All regular writes and reads go to the primary, avoiding replication lag and queue-consistency complexity. PostgreSQL is a single point of failure in this baseline.
+API modules share one deployment and database. Each Uvicorn worker has an independent async pool. The API and migration runner take their PostgreSQL connection string from `DATABASE_URL`. All regular writes and reads go to the primary, avoiding replication lag and queue-consistency complexity. PostgreSQL is a single point of failure in this baseline.
 
 ### Why this stack?
 
@@ -141,13 +141,13 @@ Keep errors structured and avoid echoing secrets or arbitrary metadata, includin
 
 ## 4. Physical data model
 
-Illustrative migration SQL (apply with privileged migration role; runtime grants in section 6):
+The table and index definitions live in [migration 001](migrations/001.sql). Runtime grants are described in section 6.
 
 ```sql
 CREATE TABLE tenants (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name TEXT NOT NULL,
-    api_key_hash BYTEA NOT NULL UNIQUE CHECK (octet_length(api_key_hash) = 32),
+    api_key_hash BYTEA UNIQUE NOT NULL,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -155,14 +155,11 @@ CREATE TABLE tenants (
 CREATE TABLE usage_events (
     tenant_id BIGINT NOT NULL REFERENCES tenants(id),
     event_id UUID NOT NULL,
-    event_type VARCHAR(64) NOT NULL CHECK (event_type IN (
-        'api_request', 'tokens_consumed', 'compute_ms', 'storage_bytes', 'file_upload'
-    )),
-    quantity BIGINT NOT NULL CHECK (quantity >= 0),
     occurred_at TIMESTAMPTZ NOT NULL,
     ingested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    metadata JSONB NOT NULL DEFAULT '{}'::jsonb
-        CHECK (jsonb_typeof(metadata) = 'object'),
+    quantity BIGINT NOT NULL CHECK (quantity >= 0),
+    event_type SMALLINT NOT NULL CHECK (event_type BETWEEN 1 AND 5),
+    metadata JSONB,
     PRIMARY KEY (tenant_id, event_id)
 ) PARTITION BY HASH (tenant_id);
 
@@ -176,8 +173,8 @@ BEGIN
     END LOOP;
 END $$;
 
-CREATE INDEX idx_events_tenant_time ON usage_events
-    (tenant_id, occurred_at DESC, event_id DESC);
+CREATE INDEX idx_usage_events_tenant_time ON usage_events
+    (tenant_id, occurred_at DESC);
 ```
 
 Timestamp skew and serialized request/metadata limits are application validation rules; privileged seed/import tooling must maintain those contracts intentionally. The database enforces structural constraints, referential integrity and uniqueness. `now()` is the transaction-start timestamp, sufficient for ingestion bookkeeping; it is not a commit timestamp.
@@ -197,7 +194,7 @@ Choose 16 hash partitions initially, roughly 3.125M rows per partition on averag
 | Index | Purpose | Cost / limitation |
 |---|---|---|
 | PK B-tree `(tenant_id, event_id)` | Atomic idempotency and exact event lookup | Per-event writes, random UUID locality can be poor |
-| B-tree `(tenant_id, occurred_at DESC, event_id DESC)` | Tenant/time range, order and keyset pagination | Extra storage, WAL and maintenance |
+| B-tree `(tenant_id, occurred_at DESC)` | Tenant/time range and timestamp order | SQL uses `event_id` to break timestamp ties during pagination |
 | BRIN on `occurred_at` (experiment only) | Small time-range index if physically correlated | Lossy page-range rechecks; no ordered output; mixed tenants and late events reduce usefulness |
 | `(tenant_id, event_type, occurred_at DESC, event_id DESC)` (optional) | Selective event-type queries | Third maintained index; only add if measured benefit justifies cost |
 
@@ -213,9 +210,10 @@ sequenceDiagram
     participant A as FastAPI
     participant D as PostgreSQL
     C->>A: POST events + tenant key
-    A->>A: Validate all events and bounds
-    A->>D: Authenticate key digest
-    D-->>A: Tenant identity
+    A->>A: Check API key format and hash the key
+    A->>D: Look up credentials by digest
+    D-->>A: Tenant ID, stored digest, and active flag
+    A->>A: Verify credentials and validate event input
     A->>D: Set-based INSERT ON CONFLICT DO NOTHING (autocommit)
     D-->>A: Inserted row count and durable commit
     A-->>C: 200 received / inserted / duplicates
@@ -263,7 +261,7 @@ The granularity is validated against `hour` / `day`. PostgreSQL may select an in
 ### 5.3 Connection and workload management
 
 - Two Uvicorn processes; async pool per process, min 2 / max 10, so runtime connection budget ≤20. Start with max 100 waiting clients per pool and 2s acquisition timeout.
-- SQL statement timeout 5s, lock timeout 2s; configure role defaults or set transaction-local values. Timeouts apply to individual statements; they do not constitute a complete HTTP request deadline. A request-level deadline is an extra hardening step.
+- SQL statement timeout defaults to 5s and lock timeout defaults to 2s. The pool sets both on connection startup. They apply to individual statements.
 - Authenticate and run the tenant-scoped statement in one pool checkout. Each statement uses autocommit. A single insert statement provides atomic batch writes and commits before the API returns success.
 - Acquire connections only after inexpensive validation where possible. Do not hold a DB transaction during unrelated network work. Cap query ranges, page sizes and body size.
 - Pool timeout or transient overload returns retryable 503 rather than spawning unlimited connections. If measurements show read queries starving writes, separate bounded read/write pools with a fixed total connection budget; defer until justified.
@@ -285,11 +283,13 @@ The granularity is validated against `hour` / `day`. PostgreSQL may select an in
 
 Generate at least 256 random bits for each opaque API key; store its SHA-256 digest in `tenants`. The digest is suitable for high-entropy generated tokens, not human passwords. Test fixture credentials may be reproducible and clearly marked development-only. Key distribution and rotation are outside the public API. Production transport must use TLS.
 
-The non-owner, non-superuser runtime login inherits `usage_app`. This role can execute `public.authenticate_usage_key(bytea)` and select or insert through the event parent table. Direct tenant-table reads, direct partition access, and event updates, deletes, and truncation are denied. Migrations and seeding use separate administrative credentials.
+**Authentication.** The FastAPI dependency checks the format of the `X-API-Key` header and computes its SHA-256 digest. A parameterized lookup uses the existing unique `tenants.api_key_hash` index to fetch the tenant ID, stored digest, and active flag. Python compares the digests with `hmac.compare_digest` and checks the active flag. Missing, malformed, unknown, and inactive credentials receive the same 401 response. The request checks out one connection for credential lookup and the event operation.
 
-The API keeps the authenticated tenant ID in request-local Python state. It binds that ID to every event write and read. Migration `003_remove_event_rls.sql` disables PostgreSQL Row-Level Security and drops the former tenant policy. Apply it before deploying the updated API. This removes the tenant-setting round trip and explicit transaction commands from the request path. The latency effect has yet to be measured.
+**Authorization and isolation.** Event operations receive the tenant ID returned by authentication. The repository binds it into each INSERT and each listing or aggregation predicate. Cursor validation also uses that tenant ID. A request field or a cursor cannot choose another tenant. With row-level security disabled, a missing tenant predicate could expose other tenants' rows.
 
-Tenant isolation now depends on each query binding the authenticated tenant ID. An omitted predicate can expose other tenants’ rows, and a direct database connection using the runtime credentials can read or insert events for any tenant through the parent table.
+**Database access.** Configure a PostgreSQL login through `DATABASE_URL`. For setup, `python -m scripts.migrate` uses a login with schema ownership or creation rights. At runtime the login needs read access to credentials and read and insert access to events. FastAPI enforces tenant access using request-local identity and bound SQL parameters.
+
+**Existing databases.** The migration runner can adopt the baseline schema after verifying its tables and indexes. It preserves event and tenant data, schema objects, and the migration history.
 
 ## 7. Dataset generation and storage budget
 
@@ -306,7 +306,7 @@ Use event-type proportions of approximately 50% requests, 25% tokens, 15% comput
 
 ### 7.2 Seed procedure
 
-1. Apply migrations and create tenant fixtures with separate privileged credentials.
+1. Apply migrations and create tenant fixtures on the benchmark database.
 2. Validate a small configurable seed (e.g. 1M events) on a disposable database.
 3. Populate target size using set-based `generate_series()` SQL or streaming COPY in chunks (start 500k); avoid per-row commits and 50M HTTP requests. Use stable unique IDs and record seed settings. COPY does not perform ON CONFLICT and is not the runtime idempotent ingestion path.
 4. Optional secondary-index build after bulk population; restore full runtime schema before measurements. Keep logged tables and durability settings.
@@ -394,7 +394,7 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 20;
 
 Collect before/after snapshots in separate autocommit statements and use deltas over the interval; avoid global stats resets on shared systems. For WAL/event = delta WAL bytes / newly committed events, isolate other workloads or disclose their contribution. WAL stats are cluster-wide. `pg_stat_statements` does not give API percentiles or complete commit latency. Capture application pool wait, HTTP latency and process CPU/memory; use `iostat -xz 1`, `vmstat 1` and/or host metrics for real I/O. PostgreSQL 16 adds `pg_stat_io`; use PostgreSQL 15-compatible baseline queries and adapt only if running a newer version.
 
-Capture representative plans as the runtime role with explicit tenant filters using `EXPLAIN (ANALYZE, BUFFERS)`. Include WAL and use disposable data for writes. Check partition pruning, scanned rows, filter rechecks, sort operations, shared blocks, temporary spill and actual runtime. Query plan samples do not replace concurrent load tests.
+Capture representative plans with explicit tenant filters using `EXPLAIN (ANALYZE, BUFFERS)`. Include WAL and use disposable data for writes. Check partition pruning, scanned rows, filter rechecks, sort operations, shared blocks, temporary spill and actual runtime. Query plan samples do not replace concurrent load tests.
 
 ### 8.4 Results template — no measurements yet
 
@@ -443,12 +443,12 @@ A durable queue can smooth bursts, but does not fix inadequate sustained write c
 
 ## 10. Testing and delivery
 
-Integration tests use a real PostgreSQL instance and restricted application role. Cover successful writes, validation, atomicity, parallel duplicates and overlapping batches, cross-tenant same IDs, credential failure, tenant-scoped API results with pool reuse, denied direct partition access, rollback, exact UTC aggregation, late arrival, deterministic static pagination and malformed or mismatched cursors. Exercise retry after commit and transient DB failure where feasible. Test on a small isolated fixture database. Use a separate 50M+ benchmark database for load tests.
+Integration tests use a disposable database on a real PostgreSQL instance. They exercise credential validation, tenant-scoped results with pool reuse, idempotent writes, batch rollback, UTC aggregation, cursor pagination, database contention, and cleanup of the earlier database authentication setup. Use a separate 50M+ benchmark database for load tests.
 
 | Focused phase | Budget |
 |---|---:|
 | Requirements and design | 30 min |
-| Compose, roles and migrations | 60 min |
+| Compose and migrations | 60 min |
 | Seed generator; start large seed | 45 min |
 | API implementation | 90 min |
 | Security / correctness tests | 45 min |

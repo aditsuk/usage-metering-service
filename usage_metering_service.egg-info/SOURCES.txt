@@ -13,6 +13,8 @@ app/repositories/__init__.py
 app/repositories/events.py
 app/services/__init__.py
 app/services/events.py
+tests/test_api.py
+tests/test_migrations.py
 usage_metering_service.egg-info/PKG-INFO
 usage_metering_service.egg-info/SOURCES.txt
 usage_metering_service.egg-info/dependency_links.txt

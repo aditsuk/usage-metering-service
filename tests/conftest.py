@@ -1,5 +1,6 @@
 import os
 import secrets
+from contextlib import contextmanager
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -13,7 +14,6 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from app.auth import hash_api_key
 from app.config import Settings
 from app.main import create_app
-from scripts.db import create_database, provision_login
 from scripts.migrate import migrate
 
 
@@ -28,33 +28,36 @@ class Tenant:
 
 
 @pytest.fixture(scope="session")
-def database():
+def temporary_database():
     load_dotenv()
     management_url = os.environ.get("TEST_ADMIN_DATABASE_URL")
     if not management_url or conninfo_to_dict(management_url).get("dbname") != "postgres":
         pytest.fail("Set TEST_ADMIN_DATABASE_URL to the maintenance database named postgres")
 
-    suffix = uuid4().hex
-    name = f"metering_test_{suffix}"
-    role = f"meter_test_{suffix}"
-    password = secrets.token_urlsafe(32)
-    admin_url = make_conninfo(management_url, dbname=name)
-    app_url = make_conninfo(admin_url, user=role, password=password)
-    with psycopg.connect(management_url, autocommit=True) as cluster:
-        create_database(cluster, name)
-        try:
-            with psycopg.connect(admin_url, autocommit=True) as admin:
-                migrate(admin)
-                provision_login(admin, role, password)
-            yield admin_url, app_url
-        finally:
-            cluster.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
-            cluster.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+    @contextmanager
+    def create():
+        name = f"metering_test_{uuid4().hex}"
+        with psycopg.connect(management_url, autocommit=True) as cluster:
+            cluster.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+            try:
+                yield make_conninfo(management_url, dbname=name)
+            finally:
+                cluster.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+    return create
+
+
+@pytest.fixture(scope="session")
+def database(temporary_database):
+    with temporary_database() as url:
+        with psycopg.connect(url, autocommit=True) as connection:
+            migrate(connection)
+        yield url
 
 
 @pytest.fixture
 def admin(database):
-    with psycopg.connect(database[0], autocommit=True) as connection:
+    with psycopg.connect(database, autocommit=True) as connection:
         yield connection
 
 
@@ -73,7 +76,7 @@ def tenants(admin):
 @pytest.fixture
 async def api(database):
     app = create_app(Settings(
-        database_url=database[1],
+        database_url=database,
         db_pool_min_size=1,
         db_pool_max_size=1,
         db_acquire_timeout_seconds=0.1,

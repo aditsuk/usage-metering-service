@@ -1,12 +1,14 @@
 import argparse
 import hashlib
+import time
+from pathlib import Path
 
 import psycopg
-from psycopg.conninfo import conninfo_to_dict
 
-from scripts.db import ROOT, admin_connection, env, provision_login, scalar
+from app.config import Settings
 
 BASELINE = "001.sql"
+MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 
 
 def check_existing_baseline(connection) -> None:
@@ -55,7 +57,7 @@ def migrate(connection) -> None:
         applied = dict(connection.execute(
             "SELECT filename, checksum FROM public.metering_schema_migrations"
         ).fetchall())
-        for path in sorted((ROOT / "migrations").glob("*.sql")):
+        for path in sorted(MIGRATIONS.glob("*.sql")):
             source = path.read_text()
             checksum = hashlib.sha256(path.read_bytes()).hexdigest()
             if path.name in applied:
@@ -83,21 +85,26 @@ def migrate(connection) -> None:
             print(f"Applied {path.name}", flush=True)
 
 
+def connect_when_ready(dsn: str, wait_timeout: int):
+    deadline = time.monotonic() + wait_timeout
+    while True:
+        try:
+            return psycopg.connect(dsn, autocommit=True, connect_timeout=2)
+        except psycopg.OperationalError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(1, remaining))
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Migrate the configured PostgreSQL database")
-    parser.add_argument("--provision", action="store_true", help="also provision the login in DATABASE_URL")
+    parser = argparse.ArgumentParser(description="Migrate the PostgreSQL database in DATABASE_URL")
+    parser.add_argument("--wait-timeout", type=int, default=0, help="seconds to wait for PostgreSQL")
     args = parser.parse_args()
-    with admin_connection() as connection:
+    if args.wait_timeout < 0:
+        parser.error("--wait-timeout must be non-negative")
+    with connect_when_ready(Settings().database_url.get_secret_value(), args.wait_timeout) as connection:
         migrate(connection)
-        if args.provision:
-            url = env("DATABASE_URL")
-            login = conninfo_to_dict(url)
-            if login.get("dbname") != scalar(connection, "SELECT current_database()"):
-                raise SystemExit("DATABASE_URL and ADMIN_DATABASE_URL must target the same database")
-            provision_login(connection, login["user"], login["password"])
-            with psycopg.connect(url, connect_timeout=5) as application_connection:
-                if not scalar(application_connection, "SELECT pg_has_role(current_user, 'usage_app', 'USAGE')"):
-                    raise SystemExit("DATABASE_URL did not connect as an application role")
 
 
 if __name__ == "__main__":

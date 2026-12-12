@@ -1,11 +1,12 @@
 import hashlib
 import re
-from contextlib import asynccontextmanager
+from hmac import compare_digest
 from typing import Annotated
 
-from fastapi import Depends, Request, Security
+from fastapi import Depends, Security
 from fastapi.security import APIKeyHeader
 
+from app.database import DatabaseConnection
 from app.exceptions import ApiError
 
 API_KEY_PATTERN = re.compile(r"[a-zA-Z0-9_-]{43,128}")
@@ -29,13 +30,19 @@ async def api_key_digest(key: Annotated[str | None, Security(api_key_header)]) -
 KeyDigest = Annotated[bytes, Depends(api_key_digest)]
 
 
-@asynccontextmanager
-async def tenant_connection(request: Request, digest: bytes):
-    async with request.app.state.pool.connection() as connection:
-        result = await connection.execute(
-            "SELECT public.authenticate_usage_key(%s) AS tenant_id", (digest,)
-        )
-        tenant_id = (await result.fetchone())["tenant_id"]
-        if tenant_id is None:
-            raise unauthorized()
-        yield connection, tenant_id
+async def authenticate_tenant(digest: KeyDigest, connection: DatabaseConnection) -> int:
+    result = await connection.execute(
+        "SELECT id, api_key_hash, is_active FROM public.tenants WHERE api_key_hash = %s",
+        (digest,),
+    )
+    credentials = await result.fetchone()
+    if (
+        credentials is None
+        or not compare_digest(digest, credentials["api_key_hash"])
+        or not credentials["is_active"]
+    ):
+        raise unauthorized()
+    return credentials["id"]
+
+
+TenantId = Annotated[int, Depends(authenticate_tenant)]

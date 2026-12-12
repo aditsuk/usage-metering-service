@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     max_page_size: int = Field(default=500, ge=1, le=1000)
     default_page_size: int = Field(default=100, ge=1, le=1000)
     max_range_days: int = Field(default=90, ge=1, le=366)
+    benchmark_timings: bool = False
 
     @model_validator(mode="after")
     def validate_limits(self) -> Self:

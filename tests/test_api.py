@@ -64,9 +64,11 @@ async def test_same_event_id_and_cross_tenant_access(api, tenants):
         response = await client.post("/v1/events", headers=tenant.headers, json={**shared, "quantity": quantity})
         assert response.json()["inserted"] == 1
     for tenant, quantity in [(first, 11), (second, 22)]:
-        response = await client.get("/v1/events", headers=tenant.headers, params=RANGE)
+        other_tenant = second if tenant == first else first
+        params = {**RANGE, "tenant_id": other_tenant.id}
+        response = await client.get("/v1/events", headers=tenant.headers, params=params)
         assert [row["quantity"] for row in response.json()["events"]] == [quantity]
-        response = await client.get("/v1/usage/summary", headers=tenant.headers, params=RANGE)
+        response = await client.get("/v1/usage/summary", headers=tenant.headers, params=params)
         assert response.json()["buckets"] == [
             {"bucket_start": START, "event_count": 1, "total_quantity": quantity},
         ]
@@ -130,7 +132,7 @@ async def test_atomic_database_batch_rollback(api, tenants, admin):
 
 async def test_unauthorized_and_health(api, tenants):
     client, _ = api
-    for headers in ({}, {"X-API-Key": "k" * 43}, tenants(active=False).headers):
+    for headers in ({}, {"X-API-Key": "too-short"}, {"X-API-Key": "k" * 43}, tenants(active=False).headers):
         for path in ("/v1/events", "/v1/usage/summary"):
             response = await client.get(path, headers=headers, params=RANGE)
             assert response.status_code == 401
@@ -141,24 +143,19 @@ async def test_unauthorized_and_health(api, tenants):
         assert (await client.get(f"/health/{endpoint}")).json() == {"status": status}
 
 
-def test_role_privileges_without_rls(database):
-    with psycopg.connect(database[1], autocommit=True) as connection:
-        privileges = connection.execute(
-            """
-            SELECT NOT (r.rolsuper OR r.rolbypassrls), c.relowner <> r.oid,
-                c.relrowsecurity, c.relforcerowsecurity
-            FROM pg_roles r, pg_class c WHERE r.rolname = current_user
-              AND c.oid = 'public.usage_events'::regclass
-            """
-        ).fetchone()
-        assert privileges == (True, True, False, False)
-        for statement in [
-            "SELECT * FROM public.usage_events_p0",
-            "SELECT api_key_hash FROM public.tenants",
-            "DELETE FROM public.usage_events",
-        ]:
-            with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                connection.execute(statement)
+async def test_tenant_deactivation_takes_effect_on_next_request(api, admin, tenants):
+    client, _ = api
+    tenant = tenants()
+    assert (await client.get("/v1/events", headers=tenant.headers, params=RANGE)).status_code == 200
+
+    admin.execute("UPDATE public.tenants SET is_active = false WHERE id = %s", (tenant.id,))
+
+    response = await client.post("/v1/events/batch", headers=tenant.headers, json={"events": [event()]})
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "unauthorized"
+    assert admin.execute(
+        "SELECT count(*) FROM public.usage_events WHERE tenant_id = %s", (tenant.id,)
+    ).fetchone() == (0,)
 
 
 async def test_pooled_connection_tenant_isolation(api, tenants):
